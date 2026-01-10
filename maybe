@@ -1,0 +1,370 @@
+clc;
+clear;
+close all;
+
+% --- GLOBAL SETTINGS ---
+ files = {'BTCUSDT.csv', 'ETHUSDT.csv', 'XRPUSDT.csv', 'BNBUSDT.csv', 'SOLUSDT.csv', 'DOGEUSDT.csv', 'ADAUSDT.csv', 'LINKUSDT.csv', 'DOTUSDT.csv', 'LTCUSDT.csv'};
+    
+% Date Parameters (Hardcoded as per assignment requirements)
+start_date = datetime(2020, 8, 31);
+end_date   = datetime(2025, 11, 30);
+forecast_start_date = datetime(2021, 9, 1);
+
+fprintf('Loading Cryptocurrency Data (10 Assets)\n');
+
+% --- LOAD RETURNS & ALIGN DATES ---
+% Create a Master Timeline (Daily)
+dates = (start_date : caldays(1) : end_date)';
+[T, ~] = size(dates);
+N = length(files);
+
+% Pre-allocate Price Matrix
+raw_prices = nan(T, N);
+portfolio_names = cell(1, N);
+
+for i = 1:N
+    filename = files{i};
+    
+    % Check if file exists
+    if ~isfile(filename)
+        error('File not found: %s. Please ensure CSVs are in the folder.', filename);
+    end
+    
+    % Configure Options (Skip the URL row, Header is Row 2)
+    opts = detectImportOptions(filename);
+    opts.VariableNamesLine = 2;
+    opts.DataLine = 3;
+    opts.PreserveVariableNames = true;
+    
+    % Read Table
+    tbl_raw = readtable(filename, opts);
+    
+    % Clean Dates (Format is often yyyy-MM-dd HH:mm:ss)
+    if iscell(tbl_raw.Date) || isstring(tbl_raw.Date)
+        temp_dates = datetime(tbl_raw.Date, 'InputFormat', 'yyyy-MM-dd HH:mm:ss');
+    else
+        temp_dates = tbl_raw.Date;
+    end
+    
+    % Sort (Data often comes Newest -> Oldest, we need Oldest -> Newest)
+    [sorted_dates, sort_idx] = sort(temp_dates, 'ascend');
+    sorted_close = tbl_raw.Close(sort_idx);
+    
+    % Clean Name (Remove '-USD.csv' for the label)
+    name_clean = strrep(filename, '-USD.csv', '');
+    portfolio_names{i} = name_clean;
+    
+    % Align to Master Timeline (Lookups)
+    % This is the equivalent of "min_len" logic but for multiple files
+    [Lia, Locb] = ismember(dates, dateshift(sorted_dates, 'start', 'day'));
+    
+    % Store Data
+    raw_prices(Lia, i) = sorted_close(Locb(Lia));
+end
+
+% --- CLEANING ---
+% Fill missing prices (Asset Coursework style)
+% 'previous' is best for prices (carry forward last known price)
+raw_prices = fillmissing(raw_prices, 'previous'); 
+
+% Calculate Log Returns: r_t = ln(P_t) - ln(P_{t-1})
+log_returns = diff(log(raw_prices)); 
+dates_return = dates(2:end); 
+[T_ret, ~] = size(log_returns);
+
+% Fill missing returns with 0 (Constant) as per your reference style
+log_returns = fillmissing(log_returns, 'constant', 0);
+
+% Calculate Portfolio Return (Equal Weight Shortcut)
+portfolio_return = mean(log_returns(:, 1:9), 2);
+
+% --- SUMMARY STATISTICS ---
+missing_count = sum(isnan(log_returns), 'all');
+fprintf('\n------------------------------------------------\n');
+fprintf('Data Loaded: %d to %d (Total %d Days)\n', year(start_date), year(end_date), T);
+if missing_count > 0
+    fprintf('Missing data\n');
+    fprintf(' Found %d missing values (NaNs) in Returns.\n', missing_count);
+else
+    fprintf('No missing data found after cleaning.\n');
+end
+fprintf('------------------------------------------------\n');
+
+%% VOLATILITY FORECASTING SETUP
+% Define Indices for Forecast Period
+% Equivalent to your "start_idx" logic in BAB section
+T = length(portfolio_return); 
+
+% Define Indices for Forecast Period
+start_idx = find(dates_return >= forecast_start_date, 1);start_idx = find(dates_return >= forecast_start_date, 1);
+
+fprintf('Forecasting starts from: %s (Index: %d)\n', string(dates_return(start_idx)), start_idx);
+fprintf('Burn-in Period: %d days\n', start_idx - 1);
+fprintf('================================================\n');
+
+%% 3. Initialize Volatility Models
+% Adapted from Lab4_2025_Daily_Sol.m
+
+% Pre-allocate arrays for Volatility Forecasts
+Vol_MA    = NaN(T, 1);
+Vol_EWMA  = NaN(T, 1);
+Vol_GARCH = NaN(T, 1);
+VaR_HS    = NaN(T, 1);
+
+% Parameters
+lambda = 0.94; % For EWMA
+ma_window = 70; % 10 weeks * 7 days = 70 days
+hs_window = 250; % Historical Simulation window (e.g. 1 year)
+
+% Initial Variance for EWMA (using data before forecasting starts)
+h = var(portfolio_return(1:start_idx)); 
+
+% GARCH Model Specification
+Mdl = garch(1, 1); 
+
+%% 4. Rolling Forecast Loop
+% This loop runs from Sept 2021 to Nov 2025
+% Adapted from Lab5_2025_Sol.m
+
+disp('Rolling Forecasts');
+
+for t = start_idx:T
+    
+    % -- Data Window for Estimation --
+    % Use all data available up to yesterday (t-1)
+    % For MA and HS, we use a fixed window size.
+    % For GARCH, we often use a rolling window of 1-2 years or expanding window.
+    % Let's use a rolling window of 365 days for GARCH stability.
+    window_size = 365; 
+    
+    if t > window_size
+        ret_window = portfolio_return(t-window_size : t-1);
+    else
+        ret_window = portfolio_return(1 : t-1); % Use whatever we have if < 365
+    end
+    
+    % 1. Moving Average Volatility (last 70 days)
+    ma_ret = portfolio_return(t-ma_window : t-1);
+    Vol_MA(t) = std(ma_ret); % Daily volatility
+    
+    % 2. EWMA Volatility (Recursive)
+    previous_return = portfolio_return(t-1);
+    if t == start_idx
+        % Initialize at start of forecast period
+         Vol_EWMA(t) = sqrt(h);
+    else
+        % Sigma^2_t = lambda * Sigma^2_{t-1} + (1-lambda) * r^2_{t-1}
+        new_var = lambda * Vol_EWMA(t-1)^2 + (1-lambda) * previous_return^2;
+        Vol_EWMA(t) = sqrt(new_var);
+    end
+    
+    % 3. GARCH(1,1) Volatility
+    % We re-estimate the model every day (computationally heavy) 
+    % OR every week. For the assignment, daily re-estimation is "ideal" but slow.
+    try
+        EstMdl = estimate(Mdl, ret_window, 'Display', 'off');
+        v = forecast(EstMdl, 1, 'Y0', ret_window);
+        Vol_GARCH(t) = sqrt(v);
+    catch
+        % If estimation fails (rare), use previous day's value
+        Vol_GARCH(t) = Vol_GARCH(t-1);
+    end
+    
+    % 4. Historical Simulation VaR (1%)
+    % Use last 250-500 days
+    hs_data = portfolio_return(t-hs_window : t-1);
+    VaR_HS(t) = quantile(hs_data, 0.01); % 1% quantile
+    
+end
+
+%% 5. Calculate VaR Forecasts
+% Parametric VaR = Z(-2.326) * Volatility
+Z_score = norminv(0.01); 
+
+var_MA_Forecast    = Z_score * Vol_MA;
+var_EWMA_Forecast  = Z_score * Vol_EWMA;
+var_GARCH_Forecast = Z_score * Vol_GARCH;
+% VaR_HS is already calculated in the loop
+
+%% 6. Backtesting
+
+% Create a matrix of all VaRs for easy looping
+% Columns: [MA, EWMA, GARCH, HS]
+All_VaRs = [var_MA_Forecast, var_EWMA_Forecast, var_GARCH_Forecast, VaR_HS];
+Model_Names = {'Moving Average', 'EWMA', 'GARCH', 'Historical Sim'};
+
+% Filter for the evaluation period only (removing the NaN burn-in)
+eval_idx = start_idx:T;
+actual_returns = portfolio_return(eval_idx);
+vars_eval = All_VaRs(eval_idx, :);
+
+fprintf('\n--- Backtesting Results (1%% VaR) ---\n');
+
+for i = 1:4
+    % Identify Violations (Returns < VaR) -> Note: VaR is negative here
+    violations = actual_returns < vars_eval(:, i);
+    
+    % Basic Stats
+    num_violations = sum(violations);
+    total_days = length(violations);
+    perc_violations = (num_violations / total_days) * 100;
+    
+    fprintf('\nModel: %s\n', Model_Names{i});
+    fprintf('Violations: %d / %d (%.2f%%)\n', num_violations, total_days, perc_violations);
+
+    % Bernoulli Coverage Test (Did we fail too often?
+    Ber_res = bern_test(0.01, violations);
+    p_val_ber = 1 - chi2cdf(Ber_res, 1);
+
+    % Independence Test (Did failures cluster together?)
+    Ind_res = ind_test(violations);
+    p_val_ind = 1 - chi2cdf(Ind_res, 1);
+
+    fprintf('Bernoulli p-value: %.4f\n', p_val_ber);
+    fprintf('Independence p-value: %.4f\n', p_val_ind);
+end
+
+%% 7. Plotting (Optional Visual Check)
+figure;
+plot(dates_return(eval_idx), actual_returns, 'Color', [0.8 0.8 0.8]); hold on;
+plot(dates_return(eval_idx), vars_eval(:, 3), 'b', 'LineWidth', 1.5); % GARCH VaR
+violation_port = actual_returns < vars_eval(:, 3);
+plot(dates_return(eval_idx(violation_port)), actual_returns(violation_port), 'r.', 'MarkerSize', 8);
+legend('Actual Returns', 'GARCH 1% VaR');
+title('Portfolio Returns vs GARCH VaR Forecast');
+grid on;
+datetick('x', 'yyyy');
+
+%% ==========================================================
+%% 10TH COIN ANALYSIS (SINGLE ASSET)
+%% ==========================================================
+
+% 1. Extract Data for Coin #10
+coin_idx = 10; 
+coin_name = files{coin_idx}; % e.g., 'LTC-USD.csv'
+coin_returns = log_returns(:, coin_idx); 
+
+fprintf('\nStarting Analysis for Single Coin: %s\n', coin_name);
+fprintf('------------------------------------------------\n');
+
+% 2. Pre-allocate Arrays
+vol_MA_coin    = nan(T_ret, 1);
+vol_EWMA_coin  = nan(T_ret, 1);
+vol_GARCH_coin = nan(T_ret, 1);
+var_HS_coin    = nan(T_ret, 1);
+
+% 3. Initialize Variables
+h_coin = var(coin_returns(1:start_idx));
+vol_EWMA_coin(start_idx) = sqrt(h_coin);
+Mdl_coin = garch(1, 1);
+
+% 4. Forecasting Loop (Single Coin)
+for t = start_idx : T_ret
+    
+    % Data Window
+    window_size = 365;
+    if t > window_size
+        ret_window = coin_returns(t-window_size : t-1);
+    else
+        ret_window = coin_returns(1 : t-1);
+    end
+    
+    % A. Moving Average
+    if t > ma_window
+        ma_data = coin_returns(t-ma_window : t-1);
+        vol_MA_coin(t) = std(ma_data);
+    end
+    
+    % B. EWMA
+    if t > start_idx
+        prev_var = vol_EWMA_coin(t-1)^2;
+        prev_r2  = coin_returns(t-1)^2;
+        new_var  = lambda * prev_var + (1-lambda) * prev_r2;
+        vol_EWMA_coin(t) = sqrt(new_var);
+    end
+    
+    % C. GARCH
+    try
+        EstMdl = estimate(Mdl_coin, ret_window, 'Display', 'off');
+        v = forecast(EstMdl, 1, 'Y0', ret_window);
+        vol_GARCH_coin(t) = sqrt(v);
+    catch
+        vol_GARCH_coin(t) = vol_GARCH_coin(t-1);
+    end
+    
+    % D. Historical Simulation
+    if t > hs_window
+        hs_data = coin_returns(t-hs_window : t-1);
+        var_HS_coin(t) = quantile(hs_data, 0.01);
+    end
+end
+
+%% 5. VaR & Backtesting (Single Coin)
+Z_score = norminv(0.01);
+
+VaR_MA_coin    = Z_score * vol_MA_coin;
+VaR_EWMA_coin  = Z_score * vol_EWMA_coin;
+VaR_GARCH_coin = Z_score * vol_GARCH_coin;
+
+All_VaRs_coin = [VaR_MA_coin, VaR_EWMA_coin, VaR_GARCH_coin, var_HS_coin];
+Model_Names   = {'Moving Average', 'EWMA', 'GARCH', 'Historical Sim'};
+actual_return_coin = coin_returns(eval_idx);
+vars_eval_coin  = All_VaRs_coin(eval_idx, :);
+
+fprintf('\n--- Backtesting Results: %s ---\n', coin_name);
+for i = 1:4
+    violations = actual_return_coin < vars_eval_coin(:, i);
+    num_violations = sum(violations);
+    total_days = length(violations);
+    perc_violations = (num_violations / total_days) * 100;
+    
+    fprintf('\nModel: %s\n', Model_Names{i});
+    fprintf('Violations: %d / %d (%.2f%%)\n', num_violations, total_days, perc_violations);
+    
+    % Bernoulli Coverage Test (Did we fail too often?)
+    Ber_res = bern_test(0.01, violations);
+    p_val_ber = 1 - chi2cdf(Ber_res, 1);
+
+    % Independence Test (Did failures cluster together?)
+    Ind_res = ind_test(violations);
+    p_val_ind = 1 - chi2cdf(Ind_res, 1);
+
+    fprintf('Bernoulli p-value:   %.4f\n', p_val_ber);
+    fprintf('Independence p-value: %.4f\n', p_val_ind);
+end
+
+%% 6. Comparison Plot
+
+% Top Plot: Portfolio Violations
+%nexttile;
+figure;
+plot(dates_return(eval_idx), actual_returns, 'Color', [0.8 0.8 0.8]); hold on;
+plot(dates_return(eval_idx), vars_eval(:, 3), 'b', 'LineWidth', 1.5); % Portfolio GARCH
+% Red dots for violations
+violations_port = actual_returns < vars_eval(:, 3);
+violation_dates = dates_return(eval_idx(violations_port));
+violation_values = actual_returns(violations_port);
+plot(violation_dates, violation_values, 'r.', 'MarkerSize', 8);
+title('Portfolio Risk (GARCH)');
+ylabel('Returns');
+legend('Actual', 'VaR Limit', 'Violations');
+grid on;
+axis tight;
+datetick('x', 'yyyy');
+
+% Bottom Plot: Single Coin Violations
+%nexttile;
+figure;
+plot(dates_return(eval_idx), actual_return_coin, 'Color', [0.8 0.8 0.8]); hold on;
+plot(dates_return(eval_idx), vars_eval_coin(:, 3), 'r', 'LineWidth', 1.5); % Coin GARCH
+% Red dots for violations
+violations_idx_coin = actual_return_coin < vars_eval(:, 3);
+violation_dates_coin = dates_return(eval_idx(violations_idx_coin));
+violation_values_coin = actual_return_coin(violations_idx_coin);
+plot(violation_dates_coin, violation_values_coin, 'r.', 'MarkerSize', 5);
+title(['Single Coin Risk: ' coin_name ' (GARCH)']);
+ylabel('Returns');
+legend('Actual', 'VaR Limit', 'Violations');
+grid on;
+axis tight;
+datetick('x', 'yyyy');
